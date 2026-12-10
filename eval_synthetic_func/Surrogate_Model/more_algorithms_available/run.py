@@ -1,309 +1,160 @@
-"""################################################################################
-> # **Introduction**
-> The notebook is divided into 4 major parts :
-
-*   **Part I** : define the functions
-*   **Part II** : define the CNN model
-*   **Part III** : optimization using the search algorithm
-
-################################################################################
-
-################################################################################
-> # **Part - I**
-
-*   Define the functions
-*   Generate initial dataset
-*   Set parameters
-
-################################################################################
-"""
-
-############################### Import libraries ###############################
-
+"""Synthetic benchmarks using the public DANTE objectives and neural surrogates."""
 import argparse
-import os
+from pathlib import Path
+import random
+import sys
+
 import numpy as np
-import seaborn as sns
-import matplotlib.pyplot as plt
-from search_method import *
 
-import sys 
-sys.path.append("../../..") 
-from dots.functions import *
-from dots.nn import *
+# Prefer the checkout containing this script, independently of the working directory.
+ROOT = Path(__file__).resolve().parents[3]
+if (ROOT / "dante" / "obj_functions.py").is_file():
+    sys.path.insert(0, str(ROOT))
 
+from dante import obj_functions as objectives
+from dante.utils import Tracker
 
-
-
-############################### Set the objective ###############################
-
-parser = argparse.ArgumentParser(description='Process inputs')
-parser.add_argument('--func', help='specify the test function')
-parser.add_argument('--dims', type=int, help='specify the problem dimensions')
-parser.add_argument('--samples', type=int, help='specify the number of samples to collect in the search')
-parser.add_argument('--method', help='specify the method to search')
-args = parser.parse_args()
-print("Test function:",args.func)
-print("Problem dimensions:",args.dims)
-print("Max number of samples:",args.samples)
-print("Optimization algorithm:",args.method)
-
-
-############################### Set parameters ###############################
-
-# Set the random seed for reproducibility
-random.seed(42)
-
-if args.func == 'ackley' or args.func == 'rastrigin':
-    rollout_round = 200 # DOTS performs 200 rollouts
+if __package__:
+    from . import search_method as search
 else:
-    rollout_round = 100
+    import search_method as search
 
 
-
-############################### Define the functions ###############################
-
-f = None
-if args.func == 'ackley':
-    assert args.dims > 0
-    f = Ackley(dims =args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Ackley', f=f, iters = args.samples)
-elif args.func == 'rastrigin':
-    assert args.dims > 0
-    f = Rastrigin(dims =args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Rastrigin', f=f, iters = args.samples)
-elif args.func == 'rosenbrock':
-    assert args.dims > 0
-    f = Rosenbrock(dims =args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Rosenbrock', f=f, iters = args.samples)
-elif args.func == 'levy':
-    f = Levy(dims = args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Levy', f=f, iters = args.samples)
-elif args.func == 'schwefel':
-    f = Schwefel(dims = args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Schwefel', f=f, iters = args.samples)
-elif args.func == 'michalewicz':
-    f = Michalewicz(dims = args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Michalewicz', f=f, iters = args.samples)
-elif args.func == 'griewank':
-    f = Griewank(dims = args.dims)
-    fx = Surrogate(dims =args.dims, name=args.method+'-Griewank', f=f, iters = args.samples)
-
-else:
-    print('function not defined')
-    os._exit(1)
-print('function defined')
+FUNCTIONS = {
+    "ackley": objectives.Ackley,
+    "rastrigin": objectives.Rastrigin,
+    "rosenbrock": objectives.Rosenbrock,
+    "levy": objectives.Levy,
+    "schwefel": objectives.Schwefel,
+    "michalewicz": objectives.Michalewicz,
+    "griewank": objectives.Griewank,
+}
+METHODS = {
+    "DANTE": search.DANTE,
+    "DANTE-Greedy": search.DANTE_Greedy,
+    "DANTE-eGreedy": search.DANTE_eGreedy,
+    "Random": None,
+    "DualAnnealing": search.DualAnnealing,
+    "DifferentialEvolution": search.DifferentialEvolution,
+    "CMA-ES": search.CMAES,
+}
+ALIASES = {"DOTS": "DANTE", "DOTS-Greedy": "DANTE-Greedy", "DOTS-eGreedy": "DANTE-eGreedy"}
 
 
+def make_surrogate(func, dims):
+    from dante.neural_surrogate import PredefinedSurrogateModel, get_surrogate_model
+
+    model_class = get_surrogate_model(PredefinedSurrogateModel[func.upper()])
+    surrogate = model_class(input_dims=dims)
+    if func in {"griewank", "levy", "schwefel", "michalewicz"}:
+        # Keras 3 rejects anonymous Lambda functions when reloading NN.keras.
+        # Keep the package's exact normalization and give it a registered name.
+        from tensorflow import keras
+
+        create_model = surrogate.create_model
+
+        def build_model():
+            model = create_model()
+            first = model.layers[0]
+            if isinstance(first, keras.layers.Lambda) and first.function.__name__ == "<lambda>":
+                original = first.function
+
+                @keras.utils.register_keras_serializable(package="DANTE", name=func + "_normalize")
+                def normalize(x):
+                    return original(x)
+
+                first.function = normalize
+            return model
+
+        surrogate.create_model = build_model
+    return surrogate
 
 
+def evaluate(f, points, tracker):
+    """Record each raw objective once and derive its training target."""
+    raw, targets = [], []
+    for point in points:
+        value = f(point, track=False)
+        tracker.track(value, point)
+        raw.append(value)
+        targets.append(f.scaled(value))
+    return np.asarray(raw), np.asarray(targets)
 
 
-############################### Generate initial dataset ###############################
-
-assert args.dims > 0
-assert f is not None
-assert args.samples > 0
-
-lower = f.lb
-upper = f.ub
-
-bounds = []
-for idx in range(0, len(f.lb) ):
-    bounds.append( ( float(f.lb[idx]), float(f.ub[idx])) )
+def propose(method, f, func, model, x, y, iteration):
+    rounds = 200 if func in ("ackley", "rastrigin") else 100
+    cls = METHODS[method]
+    if method == "DANTE":
+        ratio = 0.1 if func == "ackley" else 1
+        return cls(f=f, model=model, name=func).rollout(x, y, rounds, ratio, iteration)
+    optimizer = cls(f=f, dims=f.dims, model=model, name=func)
+    if method in ("DualAnnealing", "DifferentialEvolution", "CMA-ES"):
+        optimizer.mode = "fast"
+    return optimizer.rollout(x, y, rounds)
 
 
-#200 initial points
-aaa = np.arange(f.lb[0], f.ub[0] + f.turn, f.turn).round(5)
-input_X = np.random.choice(aaa,size=(200, args.dims))
-input_y = []
-input_y2 = []
-for i in input_X:
-    y1, y2 = fx(i)
-    input_y.append(y1)
-    input_y2.append(y2)
-input_X = np.array(input_X)
-input_y2 = np.array(input_y2)
-print("")
-print("="*20)
-print("200 initial data points collection completed, optimization started!")
-print("="*20)
-print("")
-plt.plot(input_y)
-
-################################# End of Part I ################################
-
-"""################################################################################
-> # **Part - II**
-
-*   define the CNN model
-
-################################################################################
-"""
-
-################################ Define and train the CNN model ################################
-
-nn = model_training(f=args.func, dims=args.dims)
-print("Surrogate model defined")
-
-model = nn(input_X,input_y2,verbose = 1)
-model.summary()
-
-################################ End of Part II ################################
-
-
-
-
-"""################################################################################
-> # **Part - III**
-
-*   optimization using the search algorithm
-
-################################################################################
-"""
-################################ optimization using the search algorithm ###############################
-
-
-if args.method == 'DOTS':
-    if args.func == 'ackley':
-        ratio = 0.1
-    elif args.func == 'rastrigin':
-        ratio = 1
-    elif args.func == 'rosenbrock':
-        ratio = 1
+def run(args):
+    random.seed(42)
+    method = ALIASES.get(args.method, args.method)
+    f = FUNCTIONS[args.func](dims=args.dims)
+    tracker = Tracker(f"{args.method}-{type(f).__name__}{args.dims}")
+    grid = np.arange(f.lb[0], f.ub[0] + f.turn, f.turn).round(5)
+    x = np.random.choice(grid, size=(200, args.dims))
+    raw, y = evaluate(f, x, tracker)
+    if method == "Random":
+        new_x = np.random.choice(grid, size=(args.samples, args.dims))
+        evaluate(f, new_x, tracker)
+        x = np.vstack((x, new_x))
     else:
-        ratio = 1
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = DOTS(f=f, model=model, name = args.func)
-        top_X = optimizer.rollout(input_X,input_y2,rollout_round,ratio,i)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)])[0] == 0:
-            break
+        nn = make_surrogate(args.func, args.dims)
+        # Retain the original preliminary fit and retraining schedule.
+        nn(x, y, verbose=1).summary()
+        for iteration in range(args.samples // 20):
+            model = nn(x, y)
+            new_x = propose(method, f, args.func, model, x, y, iteration)
+            new_raw, new_y = evaluate(f, new_x, tracker)
+            x = np.vstack((x, new_x))
+            raw = np.concatenate((raw, new_raw))
+            y = np.concatenate((y, new_y))
+            if args.func != "michalewicz" and raw[np.argmax(y)] == 0:
+                break
 
-elif args.method == 'DOTS-Greedy':
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = DOTS_Greedy(f = f, dims = args.dims, model=model, name = args.func)
-        top_X = optimizer.rollout(input_X,input_y2, rollout_round)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)]) == 0:
-            break
-
-elif args.method == 'DOTS-eGreedy':
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = DOTS_eGreedy(f = f, dims = args.dims, model=model, name = args.func)
-        top_X = optimizer.rollout(input_X,input_y2, rollout_round)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)]) == 0:
-            break
-
-elif args.method == 'Random':
-    aaa = np.arange(f.lb[0], f.ub[0] + f.turn, f.turn)
-    init_X = np.random.choice(aaa,size=(args.samples,args.dims))
-    for i in init_X:
-        init_y = fx(i)
+    tracker.dump_trace()
+    result = Path(tracker.folder_name) / "result.npy"
+    print(f"Saved {len(x)} evaluations to {result}")
+    if args.plot:
+        plot_results(x, np.load(result))
 
 
-elif args.method == 'DualAnnealing':
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = DualAnnealing(f = f, dims = args.dims, model=model, name = args.func)
-        optimizer.mode = 'fast' # 'fast' or 'origin'
-        print('This optimization is based on a ',optimizer.mode, ' mode Dual Annealing optimizer')
-        top_X = optimizer.rollout(input_X,input_y2, rollout_round)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)]) == 0:
-            break
+def plot_results(x, trace):
+    import matplotlib.pyplot as plt
+    from sklearn.manifold import TSNE
 
-elif args.method == 'DifferentialEvolution':
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = DifferentialEvolution(f = f, dims = args.dims, model=model, name = args.func)
-        optimizer.mode = 'fast' # 'fast' or 'origin'
-        print('This optimization is based on a ',optimizer.mode, ' mode Differential Evolution optimizer')
-        top_X = optimizer.rollout(input_X,input_y2, rollout_round)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)]) == 0:
-            break
-
-elif args.method == 'CMA-ES':
-    for i in range(args.samples//20):
-        model = nn(input_X,input_y2)
-        optimizer = CMAES(f = f, dims = args.dims, model=model, name = args.func)
-        optimizer.mode = 'fast' # 'fast' or 'origin'
-        print('This optimization is based on a ',optimizer.mode, ' mode CMA-ES optimizer')
-        top_X = optimizer.rollout(input_X,input_y2, rollout_round)
-        top_y = []
-        for xx in top_X:
-            y1, y2 = fx(xx)
-            top_y.append(y2)
-        top_y = np.array(top_y)
-        input_X=np.concatenate((input_X,top_X),axis=0)
-        input_y2=np.concatenate((input_y2,top_y))
-        
-        if f(input_X[np.argmax(input_y2)]) == 0:
-            break
-
-################################ Visualization ###############################
-
-results = np.load(f"{fx.tracker.foldername}/result.npy")
-plt.plot(results)
-plt.title(['ground truth progress'])
-X_new = input_X + np.ones(args.dims)
-from sklearn.manifold import TSNE
-X_embedded = TSNE(n_components=2, learning_rate='auto',
-                   init='random', perplexity=3).fit_transform(X_new)
-
-plt.figure()
-plt.scatter(X_embedded[:200,0], X_embedded[:200,1],s=5, color = 'blue')
-plt.scatter(X_embedded[200:,0], X_embedded[200:,1],s=5, color = 'red')
-plt.scatter(X_embedded[-1,0], X_embedded[-1,1],marker='*',s=100,color = 'gold')
-plt.title(['visualization of data distribution by TSNE'])
-plt.legend(['initial data','new data','global optima'])
-
-################################ End of Part III ################################
-
-"""################################################################################
-
----------------------------------------------------------------------------- That's all folks ! ----------------------------------------------------------------------------
+    plt.figure()
+    plt.plot(trace)
+    plt.title("Best objective so far")
+    points = TSNE(n_components=2, learning_rate="auto", init="random", perplexity=3).fit_transform(x)
+    plt.figure()
+    plt.scatter(*points[:200].T, s=5, label="Initial data")
+    plt.scatter(*points[200:].T, s=5, label="New data")
+    plt.scatter(*points[np.argmin(trace)], marker="*", s=100, color="gold", label="Best observed")
+    plt.legend()
+    plt.show()
 
 
-################################################################################
-"""
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--func", required=True, choices=FUNCTIONS)
+    parser.add_argument("--dims", required=True, type=int)
+    parser.add_argument("--samples", required=True, type=int,
+                        help="Additional samples after 200 initial points (full rounds of 20 for search)")
+    parser.add_argument("--method", required=True, choices=[*METHODS, *ALIASES])
+    parser.add_argument("--plot", action="store_true", help="Show progress and t-SNE after the run")
+    args = parser.parse_args()
+    if args.dims < 1 or args.samples < 1:
+        parser.error("--dims and --samples must be positive")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -6,11 +6,28 @@ import math
 import random
 
 
+def _objective_prediction(name, score, dims):
+    """Convert a single DANTE surrogate score to the minimizer's objective scale."""
+    if name in ("rastrigin", "levy", "michalewicz"):
+        return -score
+    if name == "schwefel":
+        # Schwefel.scaled uses a special target for an exact zero.
+        return 0.0 if score == 10000.0 else -100 * score
+    if score == 0:
+        return math.inf
+    if name == "ackley":
+        return 100 / score - 0.01
+    if name == "rosenbrock":
+        return (100 / score - 0.01) * dims * 100
+    if name == "griewank":
+        return (10 / score - 0.001) * dims
+    raise ValueError(f"Unknown objective: {name}")
+
 
 #######################################################
-'DOTS'
+'DANTE'
 #######################################################
-class DOTS:
+class DANTE:
     def __init__(self, exploration_weight=None,f=None, model = None, name = None):
         self.Q = defaultdict(int)  # total reward of each node
         self.N = defaultdict(int)  # total visit count for each node
@@ -140,7 +157,7 @@ class DOTS:
             print(max(y))
             initial_X = X[index_max,:]
             values = self.model.predict(np.array(initial_X).reshape(1,-1,1))
-            values = float(np.array(values).reshape(1))
+            values = np.asarray(values).item()
             board_uct = opt_task(tup=tuple(initial_X), value=values, terminal=False)
             exp_weight = ratio * abs(max(y))
             self.exploration_weight = exp_weight
@@ -176,7 +193,7 @@ class DOTS:
                 exp_weight = ratio * abs(values)
                 if UCT_low ==True:
                     values = self.model.predict(np.array(initial_X).reshape(1,-1,1))
-                    values = float(np.array(values).reshape(1))
+                    values = np.asarray(values).item()
                     exp_weight = ratio*0.5*values
                 self.exploration_weight = exp_weight
                 board_uct = opt_task(tup=tuple(initial_X), value=values, terminal=False)
@@ -242,7 +259,7 @@ class DOTS:
 class Node(ABC):
     """
     A representation of a single board state.
-    DOTS works by constructing a tree of these Nodes.
+    DANTE works by constructing a tree of these Nodes.
     Could be e.g. a chess or checkers board state.
     """
     @abstractmethod
@@ -319,15 +336,15 @@ class opt_task(_OT, Node):
 
     def reward(board,model):
         values = model.predict(np.array(board.tup).reshape(1,-1,1))
-        values = float(np.array(values).reshape(1))
+        values = np.asarray(values).item()
         return values
     def is_terminal(board):
         return board.terminal
 
 #######################################################
-'DOTS-Greedy'
+'DANTE-Greedy'
 #######################################################
-class DOTS_Greedy:
+class DANTE_Greedy:
     def __init__(self, f = None, dims = 20, model = None, name = None):
         self.f = f
         self.turn = f.turn
@@ -450,9 +467,9 @@ class DOTS_Greedy:
     
 
 #######################################################
-'DOTS-Episilon-Greedy'
+'DANTE-Epsilon-Greedy'
 #######################################################
-class DOTS_eGreedy:
+class DANTE_eGreedy:
     def __init__(self, f = None, dims = 20, model = None, name = None):
         self.f = f
         self.turn = f.turn
@@ -614,23 +631,7 @@ class DualAnnealing:
         except:
            pred = self.model.predict(np.array(x).reshape(1,self.f.dims,1))
            pred = np.array(pred).reshape(1)
-        if self.name == 'ackley':
-            pred_fun=100/pred-0.01
-        elif self.name == 'rastrigin':
-            pred_fun = -1 * pred
-        elif self.name == 'rosenbrock':
-            pred_fun=(100/pred-0.01)*self.f.dims*100
-        elif self.name == 'levy':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'schwefel':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'michalewicz':
-            pred_fun = 100/pred
-        elif self.name == 'griewank':
-            pred_fun=(100/pred-0.01)*self.f.dims*0.1
-        else:
-            pred_fun=100/pred
-        return pred_fun
+        return _objective_prediction(self.name, pred.item(), self.f.dims)
     
     def single_rollout(self,X, x_current, rollout_round, top_n = 16, top_n2 = 4):
         from scipy.optimize import dual_annealing
@@ -727,23 +728,7 @@ class DifferentialEvolution:
         except:
            pred = self.model.predict(np.array(x).reshape(1,self.f.dims,1))
            pred = np.array(pred).reshape(1)
-        if self.name == 'ackley':
-            pred_fun=100/pred-0.01
-        elif self.name == 'rastrigin':
-            pred_fun = -1 * pred
-        elif self.name == 'rosenbrock':
-            pred_fun=(100/pred-0.01)*self.f.dims*100
-        elif self.name == 'levy':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'schwefel':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'michalewicz':
-            pred_fun = 100/pred
-        elif self.name == 'griewank':
-            pred_fun=(100/pred-0.01)*self.f.dims*0.1
-        else:
-            pred_fun=100/pred
-        return pred_fun
+        return _objective_prediction(self.name, pred.item(), self.f.dims)
     
     def single_rollout(self,X, x_current, rollout_round, top_n = 16, top_n2 = 4):
         from scipy.optimize import differential_evolution
@@ -838,23 +823,7 @@ class CMAES:
         except:
            pred = self.model.predict(np.array(x).reshape(1,self.f.dims,1))
            pred = np.array(pred).reshape(1)
-        if self.name == 'ackley':
-            pred_fun=100/pred-0.01
-        elif self.name == 'rastrigin':
-            pred_fun = -1 * pred
-        elif self.name == 'rosenbrock':
-            pred_fun=(100/pred-0.01)*self.f.dims*100
-        elif self.name == 'levy':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'schwefel':
-            pred_fun=(100/pred-0.01)*self.f.dims
-        elif self.name == 'michalewicz':
-            pred_fun = 100/pred
-        elif self.name == 'griewank':
-            pred_fun=(100/pred-0.01)*self.f.dims*0.1
-        else:
-            pred_fun=100/pred
-        return pred_fun
+        return _objective_prediction(self.name, pred.item(), self.f.dims)
     
     def single_rollout(self,X, x_current, rollout_round, top_n = 16, top_n2 = 4):
         import cma
@@ -913,4 +882,7 @@ class CMAES:
         return top_X
 
 
-
+# Backward-compatible imports for existing benchmark scripts.
+DOTS = DANTE
+DOTS_Greedy = DANTE_Greedy
+DOTS_eGreedy = DANTE_eGreedy
