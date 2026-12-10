@@ -91,6 +91,12 @@ print(f"Best solution: {input_x[best_index]}")
 print(f"Best objective value: {obj_function(input_x[best_index], apply_scaling=False, track=False)}")
 ```
 
+### When too few most-visited nodes remain
+
+After excluding previously sampled points, `TreeExploration` may have fewer expanded nodes than the requested number of most-visited candidates. In that case, `rollout()` raises `InsufficientVisitCandidatesError` (a `RuntimeError` subclass in `dante.tree_exploration`) and stops the current run unless the caller handles it. This preserves the requested batch composition. The exception reports the candidate counts and how often the selected coordinates differed from the starting root during this rollout.
+
+Repeated shortages can signal potential search stagnation. A single shortage does not establish that progress is impossible or that the surrogate is poorly fitted. Check validation performance and how much predictions vary across candidates. If the fit is poor, consider adjusting the learning rate, batch size or early-stopping patience. For benchmark comparisons, retain the failed run, seed and settings, document any tuning, and report retries separately.
+
 ## How to use DANTE to optimise your own function?
 
 To incorporate your own function into DANTE, please encapsulate it within a class as demonstrated below. You can find several examples in the [obj_functions.py](dante/obj_functions.py) file for reference.

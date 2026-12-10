@@ -12,6 +12,10 @@ import numpy as np
 from dante.obj_functions import ObjectiveFunction, BuiltInSyntheticFunction
 
 
+class InsufficientVisitCandidatesError(RuntimeError):
+    """The requested most-visited quota cannot be met after filtering."""
+
+
 @dataclass
 class TreeExploration:
     func: ObjectiveFunction = None
@@ -65,7 +69,11 @@ class TreeExploration:
         return np.array(new_x)
 
     def most_visit_node(self, x: np.ndarray, top_n: int) -> np.ndarray:
-        """Find the most visited nodes."""
+        """Select the requested number of expanded nodes outside the sample set.
+
+        Raises:
+            InsufficientVisitCandidatesError: Too few eligible nodes remain.
+        """
         N_visit = self.N
         childrens = [i for i in self.children]
         children_N = []
@@ -77,6 +85,17 @@ class TreeExploration:
             if not has_true:
                 children_N.append(N_visit[child])
                 X_top.append(child_tup)
+        if len(X_top) < top_n:
+            raise InsufficientVisitCandidatesError(
+                f"Tree search stopped: requested {top_n} most-visited nodes, "
+                f"but {len(X_top)} of {len(childrens)} expanded nodes remain "
+                f"after excluding previously sampled points (n={len(x)}, d={x.shape[1]}). "
+                "Repeated shortages may indicate that the search is stagnating. "
+                "Check surrogate validation performance and prediction variability. "
+                "If the fit is poor, consider adjusting surrogate hyperparameters "
+                "(e.g. learning rate, batch size or early-stopping patience). "
+                "Record the failed run, seed and settings. Report retries separately."
+            )
         children_N = np.array(children_N)
         X_top = np.array(X_top)
         ind = np.argpartition(children_N, -top_n)[-top_n:]
@@ -87,6 +106,7 @@ class TreeExploration:
         """Perform a single rollout."""
         boards = []
         boards_rand = []
+        root = board_uct
         for _ in range(0, self.rollout_round):
             self.do_rollout(board_uct)
             board_uct, board_rand = self.choose(board_uct)
@@ -94,7 +114,15 @@ class TreeExploration:
             boards_rand.append(list(board_rand))
 
         # visit nodes
-        X_most_visit = self.most_visit_node(X, num_list[1])
+        try:
+            X_most_visit = self.most_visit_node(X, num_list[1])
+        except InsufficientVisitCandidatesError as exc:
+            # Diagnose the selected path, not the randomly proposed children.
+            off_root = sum(tuple(point) != tuple(root.tup) for point in boards)
+            raise InsufficientVisitCandidatesError(
+                f"{exc} Selected coordinates differed from the starting root "
+                f"on {off_root}/{len(boards)} steps in this rollout."
+            ) from None
 
         # highest pred value nodes and random nodes
         new_x = self.data_process(X, boards)
