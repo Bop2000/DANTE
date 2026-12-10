@@ -10,7 +10,7 @@ bash run.sh
 
 --func (specify the test function) can be: ackley rastrigin rosenbrock schwefel michalewicz griewank levy
 
---method (specify the method to search) can be: DOTS DOTS-Greedy DOTS-eGreedy Random DualAnnealing DifferentialEvolution CMA-ES
+--method (specify the method to search) can be: DANTE DANTE-Greedy DANTE-eGreedy Random DualAnnealing DifferentialEvolution CMA-ES
 
 --dims (specify the problem dimensions) can be: any integer more than 1
 
